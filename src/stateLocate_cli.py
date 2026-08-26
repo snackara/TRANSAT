@@ -14,9 +14,10 @@ def main():
     parser.add_argument('-d','--debug',default=False,action='store_true',help='Creates intermediate scripts in a "debug" directory, for the purposes of troubleshooting when an attack goes awry')
     parser.add_argument('-f','--fresh',default=False,action='store_true',help='Create fresh directories for SAT attack. WARNING: deletes preexisting logs and outputs')
     parser.add_argument('-z','--tristate',default=False,action='store_true',help='Enables "tri-state" mode for circuit outputs. High-impedance mode considers situations where an output may exhibit tri-state behavior and its associated logic value may be invalid. The correlating tri-state variable name must be listed after the "output" type in the ioCSV file')
+    parser.add_argument('-s','--solver',choices=('smt','sat'),default='smt',help='Select the Z3 solving backend: general SMT solving (smt, default) or CNF-based propositional SAT solving (sat)')
     clArgs = parser.parse_args()
 
-    stateLocate(clArgs.plLogicFile,clArgs.ioCSV,clArgs.fresh,clArgs.debug,clArgs.tristate)
+    stateLocate(clArgs.plLogicFile,clArgs.ioCSV,clArgs.fresh,clArgs.debug,clArgs.tristate,solver_backend=clArgs.solver)
 
 
 if __name__ == '__main__':
