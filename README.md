@@ -44,6 +44,12 @@ abcAttack <encryptedVerilog> <oracleVerilog>
 
 # State location in propositional netlists:
 stateLocate <plLogicFile> <ioCSV>
+
+# State location using Z3's general SMT solver (default):
+stateLocate <plLogicFile> <ioCSV> --solver smt
+
+# State location after CNF conversion using Z3's SAT solver:
+stateLocate <plLogicFile> <ioCSV> --solver sat
 ```
 For examples on how to run a SAT attack, see the shell scripts in the test/ directory. The output of a SAT attack is  "extracted_key.csv", located in the work/ 
 directory created by the attack script. Verification tool results are printed directly to the terminal. 

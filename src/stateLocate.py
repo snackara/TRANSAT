@@ -513,7 +513,7 @@ def runZ3(trgtZ3:str,voi=[]) -> Tuple[bool,list]:
     return satisfied,voiVals
 
 
-def stateLocate(plLogicFile: str, ioCSV: str, fresh=False, debug=False, highImpedance=False, num_threads=None) -> list:
+def stateLocate(plLogicFile: str, ioCSV: str, fresh=False, debug=False, highImpedance=False, num_threads=None, solver_backend='smt') -> list:
     '''
     Find state-holding nets using parallel Z3 solving
     '''
@@ -570,6 +570,12 @@ def stateLocate(plLogicFile: str, ioCSV: str, fresh=False, debug=False, highImpe
     
     print(f"Testing {len(all_cycles_to_test)} unique cycles...")
     
+    if solver_backend not in ('smt', 'sat'):
+        raise ValueError(f'Unsupported solver backend "{solver_backend}". Choose "smt" or "sat".')
+
+    # Select one solver backend for every candidate cycle in this run.
+    cycle_solver = test_cycle_parallel if solver_backend == 'smt' else test_cycle_sat
+
     # Parallel cycle testing with chunking for better load balancing
     stateNets = set()
     completed = 0
@@ -582,7 +588,7 @@ def stateLocate(plLogicFile: str, ioCSV: str, fresh=False, debug=False, highImpe
         # Submit all tasks
         future_to_cycle = {
             executor.submit(
-                test_cycle_parallel, 
+                cycle_solver,
                 cycle, 
                 baseMiterVars, 
                 baseMiterClauses, 
@@ -598,7 +604,17 @@ def stateLocate(plLogicFile: str, ioCSV: str, fresh=False, debug=False, highImpe
             
             # Get the result from the worker 
             try:
-                is_stateful = future.result(timeout=60)  # 60 second timeout per cycle
+                solve_status, detail = future.result(timeout=60)  # 60 second timeout per cycle
+                if solve_status == 'unknown':
+                    print(f'Cycle {cycle} was not solved: {detail}')
+                    logging.warning(f'Cycle {cycle} was not solved: {detail}')
+                    continue
+                if solve_status == 'parse_error':
+                    print(f'Cycle {cycle} stopped because a clause could not be parsed: {detail}')
+                    logging.error(f'Cycle {cycle} stopped because a clause could not be parsed: {detail}')
+                    continue
+
+                is_stateful = solve_status == 'sat'
                 # If the cycle CAN hold state, add all its wires to our collection of state-holding nets
                 if is_stateful:
                     stateNets.update(cycle)
@@ -607,6 +623,7 @@ def stateLocate(plLogicFile: str, ioCSV: str, fresh=False, debug=False, highImpe
                     print(f"  Progress: {completed}/{len(all_cycles_to_test)} ({100*completed//len(all_cycles_to_test)}%) - Found {len(stateNets)} state nets")
             # Warning if test takes too long      
             except TimeoutError:
+                print(f'Cycle {cycle} was not solved: worker timed out after 60 seconds')
                 logging.warning(f"Timeout testing cycle of size {len(cycle)}")
             except Exception as e:
                 logging.warning(f"Error testing cycle: {e}")
@@ -634,10 +651,6 @@ def test_cycle_parallel(cycle, baseMiterVars, baseMiterClauses, miterSuffix):
     z3.set_param('sat.phase', 'always_false')
     z3.set_param('auto_config', False)
     z3.set_param('smt.arith.solver', 2)  # Faster arithmetic solver
-    
-    # Skip very large cycles (likely not useful)
-    if len(cycle) > 100:
-        return False
     
     # Create Z3 variables
     z3_vars = {}
@@ -671,8 +684,8 @@ def test_cycle_parallel(cycle, baseMiterVars, baseMiterClauses, miterSuffix):
         try:
             clause = eval(clause_str, {"__builtins__": {}}, eval_namespace)
             solver.add(clause)
-        except:
-            pass
+        except Exception as exc:
+            return 'parse_error', f'{clause_str!r} ({type(exc).__name__}: {exc})'
     
     # Add cycle constraints
     cycle_constraints = []
@@ -688,9 +701,84 @@ def test_cycle_parallel(cycle, baseMiterVars, baseMiterClauses, miterSuffix):
     if cycle_constraints:
         solver.add(z3.And(*cycle_constraints))
         result = solver.check()
-        return result == z3.sat
+        if result == z3.sat:
+            return 'sat', None
+        if result == z3.unsat:
+            return 'unsat', None
+        return 'unknown', solver.reason_unknown()
     
-    return False
+    return 'unsat', 'No cycle constraints were generated'
+
+
+def test_cycle_sat(cycle, baseMiterVars, baseMiterClauses, miterSuffix):
+    '''
+    Test one cycle with Z3's propositional SAT solver. The complete candidate
+    formula is bit-blasted and converted to CNF before it is given to the SAT
+    tactic, so this path does not invoke Z3's general SMT solver.
+    '''
+    z3.set_param('sat.random_seed', 42)
+    z3.set_param('sat.phase', 'always_false')
+
+    z3_vars = {}
+    for var, (varType, varArgs) in baseMiterVars.items():
+        if varType == 'Bool':
+            z3_vars[var] = z3.Bool(var)
+        elif varType == 'BitVec':
+            if varArgs:
+                match = re.search(r',\s*(\d+)', varArgs)
+                width = int(match.group(1)) if match else 8
+            else:
+                width = 8
+            z3_vars[var] = z3.BitVec(var, width)
+        else:
+            return 'parse_error', f'SAT backend cannot encode variable {var!r} of type {varType!r}'
+
+    eval_namespace = {
+        'And': z3.And, 'Or': z3.Or, 'Not': z3.Not, 'Xor': z3.Xor,
+        'Implies': z3.Implies, 'If': z3.If,
+        **z3_vars
+    }
+
+    candidate_constraints = []
+    for clause_str in baseMiterClauses:
+        try:
+            candidate_constraints.append(
+                eval(clause_str, {'__builtins__': {}}, eval_namespace)
+            )
+        except Exception as exc:
+            return 'parse_error', f'{clause_str!r} ({type(exc).__name__}: {exc})'
+
+    cycle_constraints = []
+    for net in sorted(cycle):
+        net1 = f'{net}{miterSuffix}1'
+        net2 = f'{net}{miterSuffix}2'
+        if net1 in z3_vars and net2 in z3_vars:
+            cycle_constraints.append(z3.Xor(z3_vars[net1], z3_vars[net2]))
+
+    if not cycle_constraints:
+        return 'unsat', 'No cycle constraints were generated'
+    candidate_constraints.append(z3.And(*cycle_constraints))
+
+    # CNF CONVERSION: simplify, bit-blast BitVec expressions, then apply a
+    # Tseitin transformation to produce an equisatisfiable CNF formula.
+    goal = z3.Goal()
+    goal.add(*candidate_constraints)
+    try:
+        cnf_result = z3.Then('simplify', 'bit-blast', 'tseitin-cnf')(goal)
+    except z3.Z3Exception as exc:
+        return 'parse_error', f'CNF conversion failed ({exc})'
+    if len(cnf_result) != 1:
+        return 'parse_error', f'CNF conversion produced {len(cnf_result)} subgoals instead of one'
+
+    sat_solver = z3.Tactic('sat').solver()
+    sat_solver.set('timeout', 30000)
+    sat_solver.add(*cnf_result[0])
+    result = sat_solver.check()
+    if result == z3.sat:
+        return 'sat', None
+    if result == z3.unsat:
+        return 'unsat', None
+    return 'unknown', sat_solver.reason_unknown()
 
 
 if __name__ == '__main__':
@@ -700,6 +788,7 @@ if __name__ == '__main__':
     parser.add_argument('-d','--debug',default=False,action='store_true',help='Creates intermediate scripts in a "debug" directory, for the purposes of troubleshooting when an attack goes awry')
     parser.add_argument('-f','--fresh',default=False,action='store_true',help='Create fresh directories for SAT attack. WARNING: deletes preexisting logs and outputs')
     parser.add_argument('-z','--tristate',default=False,action='store_true',help='Enables "tri-state" mode for circuit outputs. High-impedance mode considers situations where an output may exhibit tri-state behavior and its associated logic value may be invalid. The correlating tri-state variable name must be listed after the "output" type in the ioCSV file')
+    parser.add_argument('-s','--solver',choices=('smt','sat'),default='smt',help='Select the Z3 solving backend: general SMT solving (smt, default) or CNF-based propositional SAT solving (sat)')
     clArgs = parser.parse_args()
 
-    stateLocate(clArgs.plLogicFile,clArgs.ioCSV,clArgs.fresh,clArgs.debug,clArgs.tristate)
+    stateLocate(clArgs.plLogicFile,clArgs.ioCSV,clArgs.fresh,clArgs.debug,clArgs.tristate,solver_backend=clArgs.solver)
